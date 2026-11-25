@@ -9,7 +9,7 @@ from unittest.mock import patch
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
 from PIL import Image
-from PyQt5.QtCore import QSettings, Qt
+from PyQt5.QtCore import QSettings, Qt, QThreadPool
 from PyQt5.QtWidgets import QApplication, QMessageBox
 from config.style_presets import StylePresets
 from core.models import TextStyle
@@ -34,6 +34,10 @@ class TestStylePresets(unittest.TestCase):
                                bg_color=(123, 145, 167, 180), bold=True, align='right', bg_radius=23)
 
     def tearDown(self):
+        self.window.set_running(False)
+        self.window.file_list.clear()
+        QThreadPool.globalInstance().waitForDone(3000)
+        self.app.processEvents()
         self.window.close()
         self.window.deleteLater()
         self.app.processEvents()
@@ -116,6 +120,41 @@ class TestStylePresets(unittest.TestCase):
         warning.assert_called_once()
         render.assert_not_called()
         self.assertIs(self.editor.current_style, before)
+
+    def test_update_selected_style_persists_without_renaming(self):
+        self.assertFalse(self.editor.update_preset_btn.isEnabled())
+        self.store.save({'First': self.style, 'Second': replace(self.style, font_size=42)})
+        self.editor.load_presets()
+        self.editor.apply_preset(self.editor.preset_combo.findData('First'))
+        self.editor.radius_spin.setValue(31)
+        self.editor.border_spin.setValue(6)
+        self.assertIsNone(self.editor.preset_combo.currentData())
+        self.assertEqual(self.editor.editing_preset, 'First')
+        with patch('ui.preview_editor.QInputDialog.getText') as dialog:
+            self.editor.update_preset_btn.click()
+        dialog.assert_not_called()
+        rebuilt = StylePresets(QSettings(self.ini, QSettings.IniFormat)).load()
+        self.assertEqual(rebuilt['First'], replace(self.style, bg_radius=31, border_width=6))
+        self.assertEqual(rebuilt['Second'].font_size, 42)
+        self.editor.apply_preset(self.editor.preset_combo.findData('Second'))
+        self.editor.size_slider.setValue(52)
+        self.editor.update_preset_btn.click()
+        self.assertEqual(self.store.load()['Second'].font_size, 52)
+        self.assertEqual(self.store.load()['First'], rebuilt['First'])
+
+    def test_failed_update_keeps_saved_style(self):
+        self.store.save({'Existing': self.style})
+        self.editor.load_presets()
+        self.editor.apply_preset(self.editor.preset_combo.findData('Existing'))
+        self.editor.border_spin.setValue(8)
+        with patch.object(self.store, 'save', side_effect=OSError('Read only')), \
+                patch('ui.preview_editor.QMessageBox.warning') as warning:
+            self.editor.update_preset_btn.click()
+        warning.assert_called_once()
+        self.assertEqual(self.editor.presets['Existing'], self.style)
+        self.assertEqual(self.store.load()['Existing'], self.style)
+        self.assertEqual(self.editor.editing_preset, 'Existing')
+        self.assertEqual(self.editor.current_style.border_width, 8)
 
     def test_output_toggle_keeps_start_visible_and_refresh_inside(self):
         self.window.show()

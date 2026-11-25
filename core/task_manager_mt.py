@@ -13,7 +13,8 @@ class TaskManagerMT:
         tasks: list[Task],
         output_dir: str,
         callback: Callable[[int, int, str], None] = None,
-        max_workers: int = 4
+        max_workers: int = 4,
+        task_callback: Callable[[Task, bool, str], None] = None
     ) -> list[str]:
         output_path = OutputHandler.create_output_directory(output_dir)
         results = []
@@ -34,9 +35,13 @@ class TaskManagerMT:
                 try:
                     result = future.result()
                     results.append(result)
+                    if task_callback:
+                        task_callback(task, True, result)
                     if callback:
                         callback(completed, len(tasks), f'完成: {task.output_name}')
                 except Exception as e:
+                    if task_callback:
+                        task_callback(task, False, str(e))
                     if callback:
                         callback(completed, len(tasks), f'失败: {task.output_name} - {str(e)}')
 
@@ -44,9 +49,23 @@ class TaskManagerMT:
 
     @staticmethod
     def _process_single_task(task: Task, output_path: Path) -> str:
-        output_file = output_path / task.output_name
+        output_file = OutputHandler.reserve_output_path(output_path, task.output_name)
+        try:
+            TaskManagerMT._write_task(task, output_file)
+        except Exception:
+            output_file.unlink(missing_ok=True)
+            raise
+        return str(output_file)
 
-        if is_image(task.media_path):
+    @staticmethod
+    def _write_task(task: Task, output_file: Path):
+        if task.canvas_size:
+            processed_image = ImageProcessor.create_text_image(
+                task.canvas_size, task.canvas_color, task.text, task.style, task.position
+            )
+            OutputHandler.save_image(processed_image, str(output_file))
+
+        elif is_image(task.media_path):
             processed_image = ImageProcessor.draw_text_on_image(
                 task.media_path,
                 task.text,
@@ -64,4 +83,6 @@ class TaskManagerMT:
                 str(output_file)
             )
 
-        return str(output_file)
+        else:
+            raise ValueError("不支持的素材格式")
+

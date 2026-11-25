@@ -22,6 +22,8 @@ class Task:
     style: TextStyle
     position: tuple[int, int]
     output_name: str
+    canvas_size: tuple[int, int] | None = None
+    canvas_color: tuple[int, int, int] = (255, 255, 255)
 
 class TaskMode(Enum):
     SINGLE_COPY = "single_copy"

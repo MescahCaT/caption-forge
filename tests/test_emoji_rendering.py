@@ -126,7 +126,7 @@ class TestEmojiRendering(unittest.TestCase):
             clip.write_videofile(source, fps=10, codec='libx264', audio=False, logger=None)
         finally:
             clip.close()
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        with contextlib.redirect_stdout(None), contextlib.redirect_stderr(None):
             VideoProcessor.add_text_to_video(source, EMOJIS[1], self.style, (50, 50), output)
         video = VideoFileClip(output)
         try:

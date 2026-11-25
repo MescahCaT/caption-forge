@@ -12,6 +12,22 @@ from utils.emoji_utils import emoji_image, split_graphemes
 class ImageProcessor:
 
     @staticmethod
+    def center_text_position(size, text, style):
+        overlay = ImageProcessor.render_text_overlay(size, text, style, (0, 0))
+        bounds = overlay.getchannel('A').getbbox()
+        if bounds is None:
+            return (0, 0)
+        left, top, right, bottom = bounds
+        return ((size[0] - right + left) // 2 - left,
+                (size[1] - bottom + top) // 2 - top)
+
+    @staticmethod
+    def create_text_image(size, background, text, style, position):
+        image = Image.new('RGB', size, background).convert('RGBA')
+        overlay = ImageProcessor.render_text_overlay(size, text, style, position)
+        return Image.alpha_composite(image, overlay).convert('RGB')
+
+    @staticmethod
     def draw_text_on_image(
         image_path: str,
         text: str,
@@ -108,7 +124,7 @@ class VideoProcessor:
             overlay = ImageProcessor.render_text_overlay(tuple(video.size), text, style, position)
             txt_clip = ImageClip(np.array(overlay), duration=video.duration)
             final = CompositeVideoClip([video, txt_clip])
-            final.write_videofile(output_path, codec=VIDEO_CODEC, audio_codec='aac')
+            final.write_videofile(output_path, codec=VIDEO_CODEC, audio_codec='aac', logger=None)
         finally:
             if final is not None:
                 final.close()

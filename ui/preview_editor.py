@@ -1,10 +1,10 @@
 from PyQt5.QtWidgets import (
     QWidget, QLabel, QVBoxLayout, QPushButton, QHBoxLayout,
     QSpinBox, QSlider, QColorDialog, QCheckBox, QButtonGroup, QFileDialog, QGridLayout, QScrollArea,
-    QComboBox, QInputDialog, QMessageBox
+    QComboBox, QInputDialog, QMessageBox, QToolButton, QFrame
 )
-from PyQt5.QtCore import Qt, QPointF, QRectF, QSignalBlocker, pyqtSignal
-from PyQt5.QtGui import QPixmap, QColor, QImage
+from PyQt5.QtCore import Qt, QPointF, QRectF, QSize, QEvent, QTimer, QSignalBlocker, pyqtSignal
+from PyQt5.QtGui import QPixmap, QColor, QImage, QIcon
 from pathlib import Path
 from PIL import Image
 from dataclasses import replace
@@ -108,46 +108,75 @@ class PreviewEditor(QWidget):
         super().__init__()
         self.preset_store = preset_store if preset_store is not None else StylePresets()
         self.presets = {}
+        self.editing_preset = None
         self.current_media = None
         self.current_text = ""
+        self.canvas_size = None
+        self.canvas_background = (255, 255, 255)
         self.current_style = TextStyle('', DEFAULT_FONT_SIZE, DEFAULT_FONT_COLOR)
         self.text_position = (50, 50)
+        self.resize_timer = QTimer(self)
+        self.resize_timer.setSingleShot(True)
+        self.resize_timer.setInterval(70)
+        self.resize_timer.timeout.connect(self.fit_preview)
         self.init_ui()
         self.set_style(self.current_style)
         self.load_presets()
 
     def init_ui(self):
         layout = QVBoxLayout()
-        layout.setContentsMargins(5, 5, 5, 5)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
         layout.addLayout(self._create_preset_controls())
 
         toolbar = self._create_toolbar()
         layout.addWidget(toolbar)
-        layout.addWidget(self._create_style_controls())
+        self.advanced_styles = QScrollArea()
+        self.advanced_styles.setFrameShape(QFrame.NoFrame)
+        self.advanced_styles.setWidgetResizable(True)
+        self.advanced_styles.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.advanced_styles.setFixedHeight(108)
+        self.advanced_styles.setWidget(self._create_style_controls())
+        layout.addWidget(self.advanced_styles)
+        self.advanced_styles.hide()
 
         self.canvas = PreviewCanvas()
         self.canvas.position_changed.connect(self.on_position_changed)
         self.canvas.setToolTip("按住文字拖动位置")
         self.canvas.setAlignment(Qt.AlignCenter)
-        self.canvas.setStyleSheet("background-color: #1e1e1e; border: 1px solid #444;")
-        self.canvas.setMinimumSize(500, 400)
-
-        scroll = QScrollArea()
-        scroll.setWidget(self.canvas)
-        scroll.setAlignment(Qt.AlignCenter)
-        layout.addWidget(scroll, 1)
+        self.canvas.setObjectName('previewCanvas')
+        self.canvas.setMinimumSize(1, 1)
+        self.canvas.setWordWrap(True)
+        self.canvas.setText("添加素材，在这里预览配字效果")
+        self.scroll = QScrollArea()
+        self.scroll.setObjectName('previewScroll')
+        self.scroll.setFrameShape(QFrame.NoFrame)
+        self.scroll.viewport().setObjectName('previewViewport')
+        self.scroll.viewport().installEventFilter(self)
+        self.scroll.setWidget(self.canvas)
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setAlignment(Qt.AlignCenter)
+        layout.addWidget(self.scroll, 1)
+        self.preview_info = QLabel("实时预览 · 彩色 Emoji · 可拖动文字")
+        self.preview_info.setObjectName('previewInfo')
+        layout.addWidget(self.preview_info)
         self.setLayout(layout)
 
     def _create_preset_controls(self):
         layout = QHBoxLayout()
-        layout.addWidget(QLabel("自定义样式"))
+        layout.addWidget(QLabel("文字样式"))
         self.preset_combo = QComboBox()
         self.preset_combo.setMinimumContentsLength(12)
+        self.preset_combo.setIconSize(QSize(64, 24))
         self.preset_combo.activated[int].connect(self.apply_preset)
         layout.addWidget(self.preset_combo, 1)
         self.save_preset_btn = QPushButton("保存当前样式")
         self.save_preset_btn.clicked.connect(self.save_preset)
         layout.addWidget(self.save_preset_btn)
+        self.update_preset_btn = QPushButton("更新样式")
+        self.update_preset_btn.setEnabled(False)
+        self.update_preset_btn.clicked.connect(self.update_preset)
+        layout.addWidget(self.update_preset_btn)
         return layout
 
     def load_presets(self):
@@ -160,12 +189,26 @@ class PreviewEditor(QWidget):
         self.refresh_presets()
 
     def refresh_presets(self, selected=None):
+        self.editing_preset = selected
+        self.update_preset_btn.setEnabled(selected is not None and self.save_preset_btn.isEnabled())
+        self.update_preset_btn.setToolTip(f"将当前设置保存到“{selected}”" if selected else "先选择一个已保存的样式")
         self.preset_combo.clear()
-        self.preset_combo.addItem("选择已保存的样式", None)
+        self.preset_combo.addItem("自定义样式 · 选择已保存的效果", None)
         for name in sorted(self.presets):
-            self.preset_combo.addItem(name, name)
+            self.preset_combo.addItem(self.preset_icon(self.presets[name]), name, name)
         if selected is not None:
             self.preset_combo.setCurrentIndex(self.preset_combo.findData(selected))
+
+    @staticmethod
+    def preset_icon(style):
+        sample = replace(style, font_size=20, char_spacing=0, align='left', border_width=min(1, style.border_width))
+        background = (103, 118, 140, 255) if sum(style.color) > 540 else (238, 242, 248, 255)
+        image = Image.new('RGBA', (140, 44), background)
+        overlay = ImageProcessor.render_text_overlay(image.size, 'Aa', sample, (10, 5))
+        image = Image.alpha_composite(image, overlay).convert('RGB')
+        data = image.tobytes('raw', 'RGB')
+        qimage = QImage(data, image.width, image.height, image.width * 3, QImage.Format_RGB888)
+        return QIcon(QPixmap.fromImage(qimage))
 
     def save_preset(self):
         if not self.save_preset_btn.isEnabled():
@@ -179,6 +222,13 @@ class PreviewEditor(QWidget):
             QMessageBox.No
         ) != QMessageBox.Yes:
             return
+        self.persist_preset(name)
+
+    def update_preset(self):
+        if self.update_preset_btn.isEnabled() and self.editing_preset in self.presets:
+            self.persist_preset(self.editing_preset)
+
+    def persist_preset(self, name):
         presets = {**self.presets, name: replace(self.current_style)}
         try:
             self.preset_store.save(presets)
@@ -196,33 +246,39 @@ class PreviewEditor(QWidget):
         if style.font_path and not Path(style.font_path).is_file():
             QMessageBox.warning(self, "字体文件不存在", "请重新选择字体后保存该样式。")
             return
+        self.editing_preset = name
+        self.update_preset_btn.setEnabled(self.save_preset_btn.isEnabled())
+        self.update_preset_btn.setToolTip(f"将当前设置保存到“{name}”")
         self.set_style(replace(style))
         self.render_text_preview()
         self.style_changed.emit(self.current_style)
 
     def _create_toolbar(self):
         toolbar = QWidget()
-        toolbar.setStyleSheet("background-color: #f5f5f5; padding: 5px; border-radius: 5px;")
+        toolbar.setObjectName('styleToolbar')
         layout = QHBoxLayout()
-        layout.setContentsMargins(5, 5, 5, 5)
+        layout.setContentsMargins(6, 4, 6, 4)
+        layout.setSpacing(4)
 
         self.size_slider = QSlider(Qt.Horizontal)
         self.size_slider.setRange(10, 200)
-        self.size_slider.setMinimumWidth(130)
-        self.size_slider.setMaximumWidth(240)
+        self.size_slider.setMinimumWidth(70)
+        self.size_slider.setMaximumWidth(180)
         self.size_slider.valueChanged.connect(self.on_toolbar_change)
         self.size_label = QLabel()
         self.size_label.setMinimumWidth(28)
 
         self.bold_btn = QPushButton("B")
         self.bold_btn.setCheckable(True)
-        self.bold_btn.setMaximumWidth(30)
+        self.bold_btn.setFixedWidth(32)
+        self.bold_btn.setToolTip("加粗")
         self.bold_btn.setStyleSheet("font-weight: bold;")
         self.bold_btn.toggled.connect(self.on_toolbar_change)
 
-        self.color_btn = QPushButton("A")
-        self.color_btn.setMaximumWidth(30)
-        self.color_btn.setStyleSheet("color: white; background-color: black; font-weight: bold;")
+        self.color_btn = QPushButton()
+        self.color_btn.setFixedWidth(28)
+        self.color_btn.setToolTip("文字颜色")
+        self.color_btn.setAccessibleName("文字颜色")
         self.color_btn.clicked.connect(self.select_text_color)
 
         self.bg_check = QCheckBox("背景")
@@ -230,22 +286,30 @@ class PreviewEditor(QWidget):
         self.bg_check.toggled.connect(self.on_toolbar_change)
 
         self.align_group = QButtonGroup(self)
-        self.align_left = QPushButton("左对齐")
+        self.align_left = QPushButton("左")
         self.align_left.setCheckable(True)
         self.align_left.setChecked(True)
-        self.align_left.setMinimumWidth(60)
+        self.align_left.setFixedWidth(32)
+        self.align_left.setToolTip("左对齐")
+        self.align_left.setAccessibleName("左对齐")
 
-        self.align_center = QPushButton("居中")
+        self.align_center = QPushButton("中")
         self.align_center.setCheckable(True)
-        self.align_center.setMinimumWidth(60)
+        self.align_center.setFixedWidth(32)
+        self.align_center.setToolTip("居中对齐")
+        self.align_center.setAccessibleName("居中对齐")
 
-        self.align_right = QPushButton("右对齐")
+        self.align_right = QPushButton("右")
         self.align_right.setCheckable(True)
-        self.align_right.setMinimumWidth(60)
+        self.align_right.setFixedWidth(32)
+        self.align_right.setToolTip("右对齐")
+        self.align_right.setAccessibleName("右对齐")
 
         self.align_group.addButton(self.align_left, 0)
         self.align_group.addButton(self.align_center, 1)
         self.align_group.addButton(self.align_right, 2)
+        for button in (self.bold_btn, self.align_left, self.align_center, self.align_right):
+            button.setObjectName('compactButton')
         self.align_group.buttonClicked.connect(self.on_toolbar_change)
 
         layout.addWidget(QLabel("字号:"))
@@ -254,49 +318,69 @@ class PreviewEditor(QWidget):
         layout.addWidget(self.bold_btn)
         layout.addWidget(self.color_btn)
         layout.addWidget(self.bg_check)
-        layout.addWidget(QLabel("|"))
         layout.addWidget(self.align_left)
         layout.addWidget(self.align_center)
         layout.addWidget(self.align_right)
         layout.addStretch()
+        self.advanced_toggle = QToolButton()
+        self.advanced_toggle.setObjectName('disclosure')
+        self.advanced_toggle.setText("更多样式")
+        self.advanced_toggle.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.advanced_toggle.setArrowType(Qt.RightArrow)
+        self.advanced_toggle.setCheckable(True)
+        self.advanced_toggle.toggled.connect(self.toggle_advanced_styles)
+        layout.addWidget(self.advanced_toggle)
 
         toolbar.setLayout(layout)
         return toolbar
 
     def _create_style_controls(self):
         panel = QWidget()
+        panel.setObjectName('advancedStyles')
         layout = QGridLayout(panel)
-        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setContentsMargins(8, 6, 8, 6)
+        layout.setHorizontalSpacing(8)
+        layout.setVerticalSpacing(4)
         font_btn = QPushButton("选择字体")
         font_btn.clicked.connect(self.select_font)
         self.font_label = QLabel("系统默认")
-        self.font_label.setMaximumWidth(180)
-        layout.addWidget(font_btn, 0, 0)
-        layout.addWidget(self.font_label, 0, 1)
+        self.font_label.setMaximumWidth(130)
+        self.font_label.setObjectName('muted')
+        layout.addWidget(font_btn, 1, 0, Qt.AlignLeft)
+        layout.addWidget(self.font_label, 1, 1)
         for column, (title, field) in enumerate([
             ("背景色", "bg_color"), ("描边色", "border_color")
         ], 2):
             button = QPushButton(title)
             button.clicked.connect(lambda _checked, name=field: self.select_style_color(name))
-            layout.addWidget(button, 0, column)
+            layout.addWidget(button, 1, column, Qt.AlignLeft)
         self.line_spin = QSpinBox()
         self.line_spin.setRange(0, 50)
         self.char_spin = QSpinBox()
         self.char_spin.setRange(0, 20)
         self.border_spin = QSpinBox()
         self.border_spin.setRange(0, 10)
+        self.border_spin.setSuffix(" px")
+        self.border_spin.setSpecialValueText("无描边")
+        self.border_spin.setAccessibleName("描边粗细")
         self.radius_spin = QSpinBox()
         self.radius_spin.setRange(0, 100)
-        for column, (title, spin) in enumerate([
-            ("行间距", self.line_spin), ("字间距", self.char_spin),
-            ("描边", self.border_spin), ("圆角", self.radius_spin)
+        self.radius_spin.setSuffix(" px")
+        self.radius_spin.setAccessibleName("背景圆角")
+        for index, (title, spin) in enumerate([
+            ("背景圆角", self.radius_spin), ("描边粗细", self.border_spin),
+            ("行间距", self.line_spin), ("字间距", self.char_spin)
         ]):
             row = QHBoxLayout()
             row.addWidget(QLabel(title))
             row.addWidget(spin)
-            layout.addLayout(row, 1, column)
+            layout.addLayout(row, (index // 2) * 2, (index % 2) * 2, 1, 2)
             spin.valueChanged.connect(self.on_toolbar_change)
         return panel
+
+    def toggle_advanced_styles(self, expanded):
+        self.advanced_styles.setVisible(expanded)
+        self.advanced_toggle.setArrowType(Qt.DownArrow if expanded else Qt.RightArrow)
 
     def set_style(self, style):
         controls = [
@@ -316,10 +400,13 @@ class PreviewEditor(QWidget):
         self.radius_spin.setValue(style.bg_radius)
         self.align_group.button(['left', 'center', 'right'].index(style.align)).setChecked(True)
         self.font_label.setText(Path(style.font_path).name if style.font_path else "系统默认")
-        self.color_btn.setStyleSheet(f"background-color: {QColor(*style.color).name()};")
+        self.font_label.setToolTip(style.font_path or "系统默认字体")
+        self.color_btn.setStyleSheet(f"background-color: {QColor(*style.color).name()}; border: 2px solid #ccd7e6; border-radius: 6px;")
         del blockers
 
     def apply_style(self, **changes):
+        if self.editing_preset is not None:
+            self.preset_combo.setItemText(0, f"修改中 · {self.editing_preset}")
         self.preset_combo.setCurrentIndex(0)
         self.set_style(replace(self.current_style, **changes))
         self.render_text_preview()
@@ -359,8 +446,10 @@ class PreviewEditor(QWidget):
         )
 
     def clear_preview(self):
+        self.resize_timer.stop()
         self.current_media = None
         self.current_text = ""
+        self.canvas_size = None
         self.canvas.base_pixmap = None
         self.canvas.source_image = None
         self.canvas.text_to_render = ""
@@ -368,16 +457,41 @@ class PreviewEditor(QWidget):
         self.canvas.drag_start = None
         self.canvas.unsetCursor()
         self.canvas.clear()
-        self.canvas.setText("未加载媒体文件")
+        self.canvas.setMinimumSize(1, 1)
+        self.canvas.setMaximumSize(16777215, 16777215)
+        self.scroll.setWidgetResizable(True)
+        self.canvas.setText("添加素材，在这里预览配字效果")
+        self.preview_info.setText("实时预览 · 彩色 Emoji · 可拖动文字")
 
     def refresh_preview(self):
-        if self.current_media:
+        if self.canvas_size:
+            self.load_text_canvas(self.canvas_size, self.canvas_background,
+                                  self.current_text, self.current_style)
+        elif self.current_media:
             self.load_preview(self.current_media, self.current_text, self.current_style)
+
+    def load_text_canvas(self, size, background, text, style):
+        self.canvas.drag_start = None
+        self.canvas.unsetCursor()
+        self.current_media = None
+        self.canvas_size = size
+        self.canvas_background = background
+        self.current_text = text
+        self.set_style(style)
+        self.canvas.source_image = Image.new('RGB', size, background).convert('RGBA')
+        self.canvas.base_pixmap = None
+        self.canvas.text_to_render = text
+        self.canvas.text_style = style
+        self.text_position = ImageProcessor.center_text_position(size, text, style)
+        self.canvas.text_position = self.text_position
+        self.fit_preview()
+        self.preview_info.setText(f"纯文字图片 · {size[0]} × {size[1]} · 拖动文字调整位置")
 
     def load_preview(self, media_path: str, text: str, style: TextStyle):
         self.canvas.drag_start = None
         self.canvas.unsetCursor()
         self.current_media = media_path
+        self.canvas_size = None
         self.current_text = text
         self.set_style(style)
         if not media_path or not Path(media_path).exists():
@@ -387,38 +501,50 @@ class PreviewEditor(QWidget):
         try:
             with Image.open(media_path) as source:
                 self.canvas.source_image = source.convert('RGBA')
-            image = self.canvas.source_image.convert('RGB')
-
-            max_width = 700
-            max_height = 600
-            aspect_ratio = image.height / image.width
-
-            if image.width > max_width:
-                display_width = max_width
-                display_height = int(display_width * aspect_ratio)
-            else:
-                display_width = image.width
-                display_height = image.height
-
-            if display_height > max_height:
-                display_height = max_height
-                display_width = int(display_height / aspect_ratio)
-
-            image = image.resize((display_width, display_height), Image.Resampling.LANCZOS)
-
-            data = image.tobytes('raw', 'RGB')
-            qimage = QImage(data, image.width, image.height, image.width * 3, QImage.Format_RGB888)
-            pixmap = QPixmap.fromImage(qimage)
-
-            self.canvas.set_base_image(pixmap)
-            self.canvas.setFixedSize(pixmap.size())
-            self.render_text_preview()
+            self.resize_timer.stop()
+            self.canvas.base_pixmap = None
+            self.canvas.text_to_render = text
+            self.canvas.text_style = style
+            self.canvas.text_position = self.text_position
+            self.fit_preview()
+            self.preview_info.setText(
+                f"{self.canvas.source_image.width} × {self.canvas.source_image.height} · 拖动文字调整位置"
+            )
 
         except Exception as e:
             self.clear_preview()
             self.canvas.setText(f"预览加载失败: {e}")
 
+    def eventFilter(self, watched, event):
+        if (watched is self.scroll.viewport() and event.type() == QEvent.Resize
+                and self.canvas.source_image is not None):
+            self.resize_timer.start()
+        return super().eventFilter(watched, event)
+
+    def fit_preview(self):
+        source = self.canvas.source_image
+        if source is None:
+            return
+        viewport = self.scroll.viewport()
+        max_width, max_height = (viewport.width() - 16, viewport.height() - 16) if self.isVisible() else (700, 600)
+        scale = min(1, max(1, max_width) / source.width, max(1, max_height) / source.height)
+        size = (max(1, int(source.width * scale)), max(1, int(source.height * scale)))
+        if self.canvas.base_pixmap is not None and self.canvas.base_pixmap.size() == QSize(*size):
+            return
+        image = source.convert('RGB').resize(size, Image.Resampling.LANCZOS)
+        data = image.tobytes('raw', 'RGB')
+        qimage = QImage(data, image.width, image.height, image.width * 3, QImage.Format_RGB888)
+        pixmap = QPixmap.fromImage(qimage)
+        self.canvas.drag_start = None
+        self.scroll.setWidgetResizable(False)
+        self.canvas.setFixedSize(pixmap.size())
+        self.canvas.set_base_image(pixmap)
+
     def render_text_preview(self):
+        if self.canvas_size:
+            self.text_position = ImageProcessor.center_text_position(
+                self.canvas_size, self.current_text, self.current_style
+            )
         self.canvas.set_text_style(
             self.current_text,
             self.current_style,
@@ -430,4 +556,4 @@ class PreviewEditor(QWidget):
 
     def on_position_changed(self, x, y):
         self.text_position = (x, y)
-        self.render_text_preview()
+        self.canvas.set_text_style(self.current_text, self.current_style, self.text_position)

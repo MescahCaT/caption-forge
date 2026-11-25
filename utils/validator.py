@@ -8,6 +8,9 @@ def validate_task_count(text_count: int, media_count: int, mode: str) -> tuple[b
     if text_count == 0 or media_count == 0:
         return False, '文案或媒体文件缺失'
 
+    if mode == 'random_match':
+        return True, ''
+
     min_count = min(text_count, media_count)
     if text_count != media_count:
         return True, f'⚠️ 数量不匹配，将生成{min_count}个文件'

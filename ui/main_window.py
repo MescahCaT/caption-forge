@@ -1,9 +1,11 @@
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QPushButton, QLabel, QTextEdit, QListWidget, QFileDialog,
-    QComboBox, QProgressBar, QMessageBox, QGroupBox, QCheckBox, QSpinBox, QToolButton
+    QPushButton, QLabel, QTextEdit, QFileDialog, QMenu,
+    QComboBox, QProgressBar, QMessageBox, QCheckBox, QSpinBox, QToolButton, QScrollArea, QFrame,
+    QColorDialog
 )
 from PyQt5.QtCore import Qt, QThread, pyqtSignal
+from PyQt5.QtGui import QColor
 from PyQt5.QtGui import QDragEnterEvent, QDropEvent
 import sys
 from pathlib import Path
@@ -13,10 +15,14 @@ from core.task_manager_mt import TaskManagerMT
 from core.input_handler import InputHandler
 from utils.validator import validate_task_count
 from ui.preview_editor import PreviewEditor
+from ui.media_list import MediaList
+from ui.theme import LIGHT_THEME
 
 class TaskWorker(QThread):
     progress = pyqtSignal(int, int, str)
     finished = pyqtSignal(list)
+    task_finished = pyqtSignal(object, bool, str)
+    failed = pyqtSignal(str)
 
     def __init__(self, tasks, output_dir, use_multithread=False, max_workers=4):
         super().__init__()
@@ -26,19 +32,19 @@ class TaskWorker(QThread):
         self.max_workers = max_workers
 
     def run(self):
-        if self.use_multithread:
-            results = TaskManagerMT.execute_tasks_parallel(
-                self.tasks,
-                self.output_dir,
-                self.progress.emit,
-                self.max_workers
-            )
-        else:
-            results = TaskManager.execute_tasks(
-                self.tasks,
-                self.output_dir,
-                self.progress.emit
-            )
+        try:
+            if self.use_multithread:
+                results = TaskManagerMT.execute_tasks_parallel(
+                    self.tasks, self.output_dir, self.progress.emit,
+                    self.max_workers, self.task_finished.emit
+                )
+            else:
+                results = TaskManager.execute_tasks(
+                    self.tasks, self.output_dir, self.progress.emit, self.task_finished.emit
+                )
+        except Exception as error:
+            self.failed.emit(str(error))
+            results = []
         self.finished.emit(results)
 
 class MainWindow(QMainWindow):
@@ -54,85 +60,174 @@ class MainWindow(QMainWindow):
         self.text_position = (50, 50)
         self.use_multithread = False
         self.max_workers = 4
+        self.running = False
+        self.active_task_indices = {}
+        self.run_error = ""
+        self.run_successes = 0
+        self.text_image_mode = False
+        self.canvas_color = (255, 255, 255)
         self.init_ui()
 
     def init_ui(self):
-        self.setWindowTitle('MediaTextWriter - 批量配字工具')
-        self.setGeometry(100, 100, 1400, 800)
+        self.setWindowTitle('CaptionForge · 配字工坊')
+        self.setGeometry(100, 80, 1180, 820)
+        self.setMinimumSize(880, 680)
+        self.setStyleSheet(LIGHT_THEME)
         self.setAcceptDrops(True)
 
         central_widget = QWidget()
+        central_widget.setObjectName('workspace')
         self.setCentralWidget(central_widget)
         main_layout = QHBoxLayout(central_widget)
+        main_layout.setContentsMargins(10, 10, 10, 10)
+        main_layout.setSpacing(6)
 
         left_panel = self.create_left_panel()
+        self.left_panel = left_panel
         right_panel = self.create_right_panel()
 
         main_layout.addWidget(left_panel, 2)
         main_layout.addWidget(right_panel, 5)
         self.text_input.textChanged.connect(self.on_text_changed)
+        self.check_input_validation()
 
     def create_left_panel(self):
-        panel = QGroupBox("输入区")
-        layout = QVBoxLayout()
+        panel = QWidget()
+        panel.setObjectName('sidebar')
+        panel.setMinimumWidth(220)
+        panel.setMaximumWidth(260)
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(12, 12, 12, 10)
+        layout.setSpacing(8)
+        brand = QLabel("CaptionForge")
+        brand.setObjectName('brand')
+        layout.addWidget(brand)
+        subtitle = QLabel("配字工坊 · 图片与视频批量配字")
+        subtitle.setObjectName('muted')
+        layout.addWidget(subtitle)
+
+        mode_layout = QHBoxLayout()
+        mode_layout.addWidget(QLabel("生成类型"))
+        self.output_mode_combo = QComboBox()
+        self.output_mode_combo.addItems(["图片/视频配字", "纯文字图片"])
+        self.output_mode_combo.currentIndexChanged.connect(self.on_output_mode_change)
+        mode_layout.addWidget(self.output_mode_combo, 1)
+        layout.addLayout(mode_layout)
+
+        canvas_layout = QHBoxLayout()
+        self.canvas_ratio_combo = QComboBox()
+        for label, size in (("1:1", (1080, 1080)), ("9:16", (1080, 1920)),
+                            ("3:4", (1080, 1440)), ("4:3", (1440, 1080)),
+                            ("16:9", (1920, 1080))):
+            self.canvas_ratio_combo.addItem(label, size)
+        self.canvas_ratio_combo.currentIndexChanged.connect(self.update_preview)
+        self.canvas_color_btn = QPushButton("背景色")
+        self.canvas_color_btn.setStyleSheet("background-color: #ffffff")
+        self.canvas_color_btn.clicked.connect(self.select_canvas_color)
+        self.canvas_ratio_combo.setEnabled(False)
+        self.canvas_color_btn.setEnabled(False)
+        canvas_layout.addWidget(self.canvas_ratio_combo, 1)
+        canvas_layout.addWidget(self.canvas_color_btn)
+        layout.addLayout(canvas_layout)
+
+        heading = QHBoxLayout()
+        title = QLabel("文案")
+        title.setObjectName('sectionTitle')
+        heading.addWidget(title)
+        heading.addStretch()
+        self.import_button = QToolButton()
+        self.import_button.setText("导入文案")
+        self.import_button.setPopupMode(QToolButton.InstantPopup)
+        menu = QMenu(self.import_button)
+        menu.addAction("从 TXT 文件导入", self.load_txt_file)
+        menu.addAction("从 Excel 文件导入", self.load_excel_file)
+        self.import_button.setMenu(menu)
+        heading.addWidget(self.import_button)
+        layout.addLayout(heading)
 
         self.text_input = QTextEdit()
-        self.text_input.setPlaceholderText("直接输入文案，或拖入TXT/Excel文件...")
-        self.text_input.setMaximumHeight(150)
-        layout.addWidget(QLabel("文案输入:"))
+        self.text_input.setPlaceholderText("写下你的文案…\n也可以导入 TXT 或 Excel 文件。")
+        self.text_input.setMinimumHeight(90)
+        self.text_input.setMaximumHeight(130)
+        self.text_input.setAcceptRichText(False)
+        self.text_input.document().setDocumentMargin(2)
+        self.text_input.setTabChangesFocus(True)
         layout.addWidget(self.text_input)
-
-        btn_load_txt = QPushButton("选择TXT文件")
-        btn_load_txt.clicked.connect(self.load_txt_file)
-        layout.addWidget(btn_load_txt)
-
-        btn_load_excel = QPushButton("选择Excel文件")
-        btn_load_excel.clicked.connect(self.load_excel_file)
-        layout.addWidget(btn_load_excel)
-
-        layout.addWidget(QLabel("\n任务模式:"))
+        mode_layout = QHBoxLayout()
+        mode_layout.addWidget(QLabel("匹配方式"))
         self.mode_combo = QComboBox()
         self.mode_combo.addItems(["单文复制", "单独对应", "随机对应"])
         self.mode_combo.currentIndexChanged.connect(self.on_mode_change)
-        layout.addWidget(self.mode_combo)
+        mode_layout.addWidget(self.mode_combo, 1)
+        layout.addLayout(mode_layout)
 
         self.warning_label = QLabel("")
-        self.warning_label.setStyleSheet("color: red; font-weight: bold;")
+        self.warning_label.setObjectName('warning')
+        self.warning_label.setWordWrap(True)
+        self.warning_label.hide()
         layout.addWidget(self.warning_label)
 
-        layout.addWidget(self.create_media_panel(), 1)
-        panel.setLayout(layout)
+        self.media_panel = self.create_media_panel()
+        layout.addWidget(self.media_panel, 1)
         return panel
 
     def create_media_panel(self):
-        panel = QGroupBox("媒体文件")
+        panel = QWidget()
         layout = QVBoxLayout()
-
-        layout.addWidget(QLabel("拖入图片/视频/文件夹:"))
-        self.file_list = QListWidget()
+        layout.setContentsMargins(0, 4, 0, 0)
+        layout.setSpacing(8)
+        heading = QHBoxLayout()
+        title = QLabel("素材库")
+        title.setObjectName('sectionTitle')
+        heading.addWidget(title)
+        heading.addStretch()
+        self.media_count_label = QLabel("0 个")
+        self.media_count_label.setObjectName('countBadge')
+        heading.addWidget(self.media_count_label)
+        layout.addLayout(heading)
+        hint = QLabel("拖入图片、视频或整个文件夹")
+        hint.setObjectName('muted')
+        layout.addWidget(hint)
+        self.file_list = MediaList()
         self.file_list.setAcceptDrops(True)
         self.file_list.currentRowChanged.connect(self.update_preview)
-        layout.addWidget(self.file_list)
+        self.file_list.itemSelectionChanged.connect(self.check_input_validation)
+        layout.addWidget(self.file_list, 1)
 
         btn_layout = QHBoxLayout()
-        btn_add = QPushButton("添加文件")
+        btn_add = QPushButton("添加素材")
         btn_add.clicked.connect(self.add_media_files)
-        btn_folder = QPushButton("添加文件夹")
+        btn_folder = QPushButton("文件夹")
         btn_folder.clicked.connect(self.add_folder)
-        btn_clear = QPushButton("清空列表")
+        btn_clear = QPushButton("清空")
         btn_clear.clicked.connect(self.clear_files)
 
         btn_layout.addWidget(btn_add)
         btn_layout.addWidget(btn_folder)
         btn_layout.addWidget(btn_clear)
         layout.addLayout(btn_layout)
-
-        panel.setLayout(layout)
+        self.media_content = QWidget(panel)
+        self.media_content.setLayout(layout)
+        panel_layout = QVBoxLayout(panel)
+        panel_layout.setContentsMargins(0, 0, 0, 0)
+        panel_layout.addWidget(self.media_content, 1)
         return panel
 
     def create_right_panel(self):
-        panel = QGroupBox("样式与预览")
-        layout = QVBoxLayout()
+        panel = QWidget()
+        panel.setObjectName('workbench')
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(6)
+        heading = QHBoxLayout()
+        title = QLabel("预览与配字")
+        title.setObjectName('sectionTitle')
+        heading.addWidget(title)
+        heading.addStretch()
+        hint = QLabel("按住文字，拖动位置")
+        hint.setObjectName('muted')
+        heading.addWidget(hint)
+        layout.addLayout(heading)
 
         self.preview_editor = PreviewEditor()
         self.preview_editor.style_changed.connect(self.on_preview_style_changed)
@@ -144,14 +239,19 @@ class MainWindow(QMainWindow):
         self.output_toggle.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
         self.output_toggle.setArrowType(Qt.RightArrow)
         self.output_toggle.setCheckable(True)
-        self.output_toggle.setStyleSheet("QToolButton { border: none; padding: 5px 0; }")
+        self.output_toggle.setObjectName('disclosure')
         self.output_toggle.toggled.connect(self.toggle_output_settings)
         layout.addWidget(self.output_toggle)
 
-        self.output_details = QWidget()
-        output_group = self.output_details
+        self.output_details = QScrollArea()
+        self.output_details.setFrameShape(QFrame.NoFrame)
+        self.output_details.setWidgetResizable(True)
+        self.output_details.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.output_details.setFixedHeight(100)
+        output_group = QWidget()
+        output_group.setObjectName('outputDetails')
         output_layout = QVBoxLayout()
-        output_layout.setContentsMargins(4, 0, 4, 4)
+        output_layout.setContentsMargins(12, 10, 12, 12)
         self.refresh_btn = QPushButton("刷新预览")
         self.refresh_btn.clicked.connect(self.preview_editor.refresh_preview)
         output_layout.addWidget(self.refresh_btn, 0, Qt.AlignLeft)
@@ -159,6 +259,7 @@ class MainWindow(QMainWindow):
         dir_layout = QHBoxLayout()
         self.output_dir_label = QLabel(self.output_dir)
         self.output_dir_label.setWordWrap(True)
+        self.output_dir_label.setObjectName('muted')
         btn_select_dir = QPushButton("选择目录")
         btn_select_dir.clicked.connect(self.select_output_dir)
         dir_layout.addWidget(self.output_dir_label, 3)
@@ -179,18 +280,31 @@ class MainWindow(QMainWindow):
         output_layout.addLayout(perf_layout)
 
         self.progress_bar = QProgressBar()
+        self.progress_bar.setTextVisible(False)
         output_layout.addWidget(QLabel("任务进度:"))
         output_layout.addWidget(self.progress_bar)
 
-        self.btn_start = QPushButton("开始任务")
-        self.btn_start.setStyleSheet("background-color: #4CAF50; color: white; font-size: 16px; padding: 10px;")
+        self.btn_start = QPushButton("开始生成")
+        self.btn_start.setObjectName('primaryButton')
         self.btn_start.clicked.connect(self.start_task)
         output_group.setLayout(output_layout)
-        layout.addWidget(output_group)
-        output_group.hide()
-        layout.addWidget(self.btn_start)
-
-        panel.setLayout(layout)
+        self.output_details.setWidget(output_group)
+        layout.addWidget(self.output_details)
+        self.output_details.hide()
+        task_bar = QWidget()
+        task_bar.setObjectName('taskBar')
+        task_layout = QHBoxLayout(task_bar)
+        task_layout.setContentsMargins(0, 6, 0, 0)
+        self.task_summary = QLabel("添加文案与素材，准备开始")
+        self.task_summary.setObjectName('muted')
+        task_layout.addWidget(self.task_summary, 1)
+        self.scope_combo = QComboBox()
+        self.scope_combo.addItems(["全部素材", "选中素材", "剩余素材"])
+        self.scope_combo.setToolTip("Ctrl / Shift 多选；剩余包含未完成和失败素材")
+        self.scope_combo.currentIndexChanged.connect(self.check_input_validation)
+        task_layout.addWidget(self.scope_combo)
+        task_layout.addWidget(self.btn_start)
+        layout.addWidget(task_bar)
         return panel
 
     def toggle_output_settings(self, expanded):
@@ -207,6 +321,8 @@ class MainWindow(QMainWindow):
             self.process_dropped_file(file_path)
 
     def process_dropped_file(self, file_path):
+        if self.running:
+            return
         path = Path(file_path)
 
         if path.suffix.lower() == '.txt':
@@ -217,7 +333,7 @@ class MainWindow(QMainWindow):
             self.add_folder_path(file_path)
         else:
             self.media_files.append(file_path)
-            self.file_list.addItem(path.name)
+            self.file_list.add_media(file_path)
 
         self.check_input_validation()
         self.update_preview()
@@ -250,7 +366,7 @@ class MainWindow(QMainWindow):
         )
         for file_path in files:
             self.media_files.append(file_path)
-            self.file_list.addItem(Path(file_path).name)
+            self.file_list.add_media(file_path)
         self.check_input_validation()
         self.update_preview()
 
@@ -263,7 +379,7 @@ class MainWindow(QMainWindow):
         files = InputHandler.parse_folder(folder)
         self.media_files.extend(files)
         for f in files:
-            self.file_list.addItem(Path(f).name)
+            self.file_list.add_media(f)
         self.check_input_validation()
         self.update_preview()
 
@@ -272,6 +388,22 @@ class MainWindow(QMainWindow):
         self.file_list.clear()
         self.check_input_validation()
         self.update_preview()
+
+    def on_output_mode_change(self, index):
+        self.text_image_mode = index == 1
+        self.media_content.setVisible(not self.text_image_mode)
+        self.scope_combo.setEnabled(not self.text_image_mode)
+        self.canvas_ratio_combo.setEnabled(self.text_image_mode)
+        self.canvas_color_btn.setEnabled(self.text_image_mode)
+        self.check_input_validation()
+        self.update_preview()
+
+    def select_canvas_color(self):
+        color = QColorDialog.getColor(QColor(*self.canvas_color), self, "选择画布背景色")
+        if color.isValid():
+            self.canvas_color = (color.red(), color.green(), color.blue())
+            self.canvas_color_btn.setStyleSheet(f"background-color: {color.name()}")
+            self.update_preview()
 
     def set_loaded_texts(self, texts):
         self.texts = texts
@@ -302,42 +434,103 @@ class MainWindow(QMainWindow):
         self.check_input_validation()
         self.update_preview()
 
+    def target_indices(self):
+        if self.text_image_mode:
+            return list(range(len(self.texts)))
+        scope = self.scope_combo.currentIndex()
+        if scope == 0:
+            return list(range(len(self.media_files)))
+        items = (self.file_list.selectedItems() if scope == 1 else
+                 [self.file_list.item(row) for row in range(self.file_list.count())
+                  if self.file_list.item(row).data(Qt.UserRole + 1) != 'completed'])
+        return sorted(item.data(Qt.UserRole) for item in items)
+
     def check_input_validation(self):
+        if not hasattr(self, 'scope_combo'):
+            return True
         text_count = len(self.texts)
         media_count = len(self.media_files)
-
-        valid, message = validate_task_count(text_count, media_count, self.task_mode.value)
+        targets = self.target_indices()
+        if self.text_image_mode:
+            valid, message = (bool(text_count), "请输入文字或导入 TXT 文本" if not text_count else "")
+        else:
+            valid, message = validate_task_count(text_count, len(targets), self.task_mode.value)
         self.warning_label.setText(message)
-
+        self.warning_label.setVisible(bool(message))
+        completed = sum(self.file_list.item(row).data(Qt.UserRole + 1) == 'completed'
+                        for row in range(self.file_list.count()))
+        self.media_count_label.setText(f"{media_count} 个")
+        if not self.running:
+            self.task_summary.setText(f"待处理 {len(targets)} · 完成 {completed}/{media_count}")
         return valid
 
     def start_task(self):
-        if not self.check_input_validation():
-            QMessageBox.warning(self, "警告", "请检查输入内容")
+        if self.running:
             return
-
-        if not self.texts or not self.media_files:
-            QMessageBox.warning(self, "警告", "请提供文案和媒体文件")
+        targets = self.target_indices()
+        if not self.texts or (not self.text_image_mode and not targets):
+            QMessageBox.warning(self, "警告", "请提供文案并选择要处理的素材")
             return
-
         self.text_style = self.preview_editor.current_style
         self.text_position = self.preview_editor.get_final_position()
-
-        tasks = TaskManager.create_tasks(
-            self.texts,
-            self.media_files,
-            self.task_mode,
-            self.text_style,
-            self.text_position
-        )
-
-        self.btn_start.setEnabled(False)
+        if self.text_image_mode:
+            size = self.canvas_ratio_combo.currentData()
+            tasks = TaskManager.create_text_tasks(
+                self.texts, size, self.canvas_color, self.text_style, self.text_position,
+                self.task_mode, self.preview_editor.current_text
+            )
+            indexed_tasks = list(enumerate(tasks))
+        elif self.task_mode == TaskMode.ONE_TO_ONE:
+            tasks = TaskManager.create_tasks(
+                self.texts, self.media_files, self.task_mode, self.text_style, self.text_position
+            )
+            indexed_tasks = [(index, task) for index, task in enumerate(tasks) if index in targets]
+        else:
+            tasks = TaskManager.create_tasks(
+                self.texts, [self.media_files[index] for index in targets], self.task_mode,
+                self.text_style, self.text_position
+            )
+            indexed_tasks = list(zip(targets, tasks))
+        tasks = [task for _, task in indexed_tasks]
+        if self.task_mode == TaskMode.ONE_TO_ONE and not any(index < len(self.texts) for index in targets):
+            QMessageBox.warning(self, "警告", "所选素材没有对应文案，请补充文案或更换匹配方式")
+            return
+        self.active_task_indices = {id(task): index for index, task in indexed_tasks}
+        self.run_error = ""
+        self.run_successes = 0
+        self.set_running(True)
+        self.task_summary.setText("正在生成…")
         self.progress_bar.setValue(0)
-
         self.worker = TaskWorker(tasks, self.output_dir, self.use_multithread, self.max_workers)
         self.worker.progress.connect(self.on_progress)
+        self.worker.task_finished.connect(self.on_task_finished)
+        self.worker.failed.connect(self.on_worker_failed)
         self.worker.finished.connect(self.on_finished)
         self.worker.start()
+
+    def set_running(self, running):
+        self.running = running
+        for control in (self.btn_start, self.scope_combo, self.left_panel,
+                        self.preview_editor, self.output_details):
+            control.setEnabled(not running)
+        self.setAcceptDrops(not running)
+
+    def on_task_finished(self, task, success, detail):
+        if success:
+            self.run_successes += 1
+        index = self.active_task_indices.get(id(task))
+        if index is not None and not self.text_image_mode:
+            self.file_list.set_result(index, success, detail)
+
+    def on_worker_failed(self, error):
+        self.run_error = error
+
+    def closeEvent(self, event):
+        if self.running:
+            QMessageBox.information(self, "任务进行中", "请等待当前任务完成后关闭窗口")
+            event.ignore()
+            return
+        super().closeEvent(event)
 
     def on_preview_style_changed(self, style: TextStyle):
         self.text_style = style
@@ -350,10 +543,16 @@ class MainWindow(QMainWindow):
 
     def update_preview(self, _row=None):
         editor = self.preview_editor
+        if self.text_image_mode:
+            text = self.texts[self.editing_text_index] if self.editing_text_index < len(self.texts) else ""
+            size = self.canvas_ratio_combo.currentData()
+            editor.load_text_canvas(size, self.canvas_color, text, editor.current_style)
+            return
         if not self.media_files:
             editor.clear_preview()
             return
-        row = max(0, self.file_list.currentRow())
+        item = self.file_list.currentItem()
+        row = item.data(Qt.UserRole) if item is not None else 0
         text_index = row if self.task_mode == TaskMode.ONE_TO_ONE else 0
         text = self.texts[text_index] if text_index < len(self.texts) else ""
         if self.editing_text_index != text_index:
@@ -371,13 +570,19 @@ class MainWindow(QMainWindow):
     def on_progress(self, current, total, message):
         progress = int((current / total) * 100)
         self.progress_bar.setValue(progress)
+        self.task_summary.setText(f"正在生成 {current}/{total} · {progress}%")
 
     def on_finished(self, results):
-        self.btn_start.setEnabled(True)
+        self.set_running(False)
         self.progress_bar.setValue(100)
+        self.check_input_validation()
+        output_count = len({str(Path(path)).casefold() for path in results})
+        failed_count = max(0, len(self.active_task_indices) - self.run_successes)
+        self.task_summary.setText(f"成功 {self.run_successes} · 失败 {failed_count} · 输出 {output_count} 个")
         QMessageBox.information(
             self, "完成",
-            f"任务完成！\n生成文件数: {len(results)}\n输出目录: {self.output_dir}"
+            f"任务结束\n成功任务: {self.run_successes}\n失败任务: {failed_count}\n实际输出文件数: {output_count}\n输出目录: {self.output_dir}"
+            + (f"\n错误: {self.run_error}" if self.run_error else "\n失败项可查看素材提示，并选择剩余素材重试")
         )
 
 def run():

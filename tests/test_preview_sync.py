@@ -8,7 +8,7 @@ from dataclasses import replace
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
 from PIL import Image, ImageFont
-from PyQt5.QtCore import QEvent, QPointF, QSettings, Qt
+from PyQt5.QtCore import QEvent, QPointF, QSettings, Qt, QThreadPool
 from PyQt5.QtGui import QFontDatabase, QImage, QMouseEvent
 from PyQt5.QtWidgets import QApplication, QTabWidget, QPushButton, QSlider
 from core.media_processor import ImageProcessor
@@ -47,6 +47,10 @@ class TestPreviewSync(unittest.TestCase):
         self.editor = self.window.preview_editor
 
     def tearDown(self):
+        self.window.set_running(False)
+        self.window.file_list.clear()
+        QThreadPool.globalInstance().waitForDone(3000)
+        self.app.processEvents()
         self.window.close()
         self.window.deleteLater()
         self.app.processEvents()
@@ -205,6 +209,7 @@ class TestPreviewSync(unittest.TestCase):
                         patch('ui.main_window.TaskManager.create_tasks', return_value=[]) as create:
                     self.window.start_task()
                 self.assertEqual(create.call_args.args[4], (25, 70))
+                self.window.set_running(False)
                 exported = ImageProcessor.draw_text_on_image(
                     self.files[0], self.editor.current_text, self.editor.current_style, (25, 70))
                 data = exported.tobytes('raw', 'RGB')
