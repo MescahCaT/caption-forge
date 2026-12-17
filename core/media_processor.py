@@ -4,13 +4,11 @@ from contextlib import ExitStack
 from tempfile import TemporaryDirectory
 from PIL import Image, ImageDraw, ImageFont
 import numpy as np
-try:
-    from moviepy.editor import VideoFileClip, ImageClip, CompositeVideoClip
-except ImportError:
-    from moviepy import VideoFileClip, ImageClip, CompositeVideoClip
+from moviepy import VideoFileClip, ImageClip, CompositeVideoClip
 from core.models import TextStyle
 from config.settings import VIDEO_CODEC, VIDEO_ENCODING_THREADS
 from core.video_resources import VIDEO_PROCESSING_SLOT
+from core.music import mix_video_audio
 from utils.emoji_utils import emoji_image, split_graphemes
 from utils.text_utils import is_cjk_char
 
@@ -187,14 +185,19 @@ class VideoProcessor:
         text: str,
         style: TextStyle,
         position: tuple[int, int],
-        output_path: str
+        output_path: str,
+        music_path: str | None = None,
+        original_volume: float = 1.0,
+        music_volume: float = 0.2
     ):
         """在视频上添加文本"""
         with VIDEO_PROCESSING_SLOT, TemporaryDirectory(prefix='captionforge-video-') as temporary:
-            VideoProcessor._encode_video(video_path, text, style, position, output_path, temporary)
+            VideoProcessor._encode_video(video_path, text, style, position, output_path, temporary,
+                                         music_path, original_volume, music_volume)
 
     @staticmethod
-    def _encode_video(video_path, text, style, position, output_path, temporary):
+    def _encode_video(video_path, text, style, position, output_path, temporary,
+                      music_path=None, original_volume=1.0, music_volume=0.2):
         with ExitStack() as resources:
             video = VideoFileClip(video_path)
             resources.callback(video.close)
@@ -203,6 +206,10 @@ class VideoProcessor:
             resources.callback(txt_clip.close)
             final = CompositeVideoClip([video, txt_clip])
             resources.callback(final.close)
+            if music_path is not None:
+                audio = mix_video_audio(video, music_path, original_volume, music_volume, resources)
+                final = final.with_audio(audio)
+                resources.callback(final.close)
             final.write_videofile(
                 output_path, codec=VIDEO_CODEC, audio_codec='aac', logger=None,
                 threads=VIDEO_ENCODING_THREADS,

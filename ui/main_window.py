@@ -23,6 +23,9 @@ from ui.preview_editor import PreviewEditor
 from ui.media_list import MediaList
 from ui.theme import LIGHT_THEME
 from ui.naming_dialog import NamingDialog
+from ui.music_panel import MusicPanel
+from core.music import MusicBindings
+from utils.file_utils import is_video
 
 class TaskWorker(QThread):
     progress = pyqtSignal(int, int, str)
@@ -61,6 +64,7 @@ class MainWindow(QMainWindow):
         self.editing_text_index = 0
         self.media_files = []
         self.media_output_dirs = {}
+        self.music_bindings = MusicBindings()
         self.output_dir = str(Path.home() / "Desktop")
         self.naming_preferences = NamingPreferences()
         naming_error = ''
@@ -257,6 +261,9 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(self.preview_editor, 1)
 
+        self.music_panel = MusicPanel()
+        layout.addWidget(self.music_panel)
+
         self.output_toggle = QToolButton()
         self.output_toggle.setText("输出设置与进度")
         self.output_toggle.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
@@ -437,6 +444,7 @@ class MainWindow(QMainWindow):
 
     def on_output_mode_change(self, index):
         self.text_image_mode = index == 1
+        self.music_panel.setEnabled(not self.text_image_mode)
         self.media_content.setVisible(not self.text_image_mode)
         self.scope_combo.setEnabled(not self.text_image_mode)
         self.canvas_ratio_combo.setEnabled(self.text_image_mode)
@@ -579,7 +587,18 @@ class MainWindow(QMainWindow):
             return
         timestamp = datetime.now()
         try:
+            music_rule = self.music_panel.settings()
+            music_rule.validate()
+            use_music = (not self.text_image_mode and music_rule.enabled
+                         and any(is_video(task.media_path) for task in tasks))
+            music_paths = (self.music_bindings.assign(
+                self.media_files, self.music_panel.music_files(), music_rule.mode
+            ) if use_music else {})
             for number, (index, task) in enumerate(indexed_tasks, 1):
+                if index in music_paths:
+                    task.music_path = music_paths[index]
+                    task.original_volume = music_rule.original_volume / 100
+                    task.music_volume = music_rule.music_volume / 100
                 if self.naming_rule.enabled:
                     task.output_name = (
                         OutputHandler.generate_text_filename(number, task.text, self.naming_rule, timestamp)
@@ -589,7 +608,7 @@ class MainWindow(QMainWindow):
                 if not self.text_image_mode:
                     task.output_dir = self.media_output_dirs.get(index)
         except ValueError as error:
-            QMessageBox.warning(self, "命名模板无效", str(error))
+            QMessageBox.warning(self, "任务设置无效", str(error))
             return
         self.active_output_dirs = sorted({task.output_dir or self.output_dir for task in tasks})
         self.active_task_indices = {id(task): index for index, task in indexed_tasks}
@@ -609,8 +628,9 @@ class MainWindow(QMainWindow):
     def set_running(self, running):
         self.running = running
         for control in (self.btn_start, self.scope_combo, self.left_panel,
-                        self.preview_editor, self.output_details):
+                        self.preview_editor, self.output_details, self.music_panel):
             control.setEnabled(not running)
+        self.music_panel.setEnabled(not running and not self.text_image_mode)
         self.setAcceptDrops(not running)
 
     def on_task_finished(self, task, success, detail):

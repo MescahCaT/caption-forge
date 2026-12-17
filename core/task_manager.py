@@ -111,7 +111,10 @@ class TaskManager:
                         task.text,
                         task.style,
                         task.position,
-                        str(output_file)
+                        str(output_file),
+                        music_path=task.music_path,
+                        original_volume=task.original_volume,
+                        music_volume=task.music_volume
                     )
 
                 else:

@@ -25,6 +25,9 @@ class Task:
     canvas_size: tuple[int, int] | None = None
     canvas_color: tuple[int, int, int] = (255, 255, 255)
     output_dir: str | None = None
+    music_path: str | None = None
+    original_volume: float = 1.0
+    music_volume: float = 0.2
 
 class TaskMode(Enum):
     SINGLE_COPY = "single_copy"
