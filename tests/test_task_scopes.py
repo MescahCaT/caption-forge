@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+import time
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
@@ -109,13 +110,12 @@ class TestTaskScopes(unittest.TestCase):
 
     def test_worker_top_level_failure_finishes_and_running_guard_blocks_edits(self):
         worker = TaskWorker([], str(self.root / 'out'))
-        failures, completed = [], []
+        failures = []
         worker.failed.connect(failures.append)
-        worker.finished.connect(completed.append)
         with patch('ui.main_window.TaskManager.execute_tasks', side_effect=OSError('bad directory')):
             worker.run()
         self.assertEqual(failures, ['bad directory'])
-        self.assertEqual(completed, [[]])
+        self.assertEqual(worker.results, [])
         self.window.set_running(True)
         before = list(self.window.media_files)
         self.window.process_dropped_file('new.png')
@@ -134,10 +134,54 @@ class TestTaskScopes(unittest.TestCase):
         window.run_successes = 0
         results = TaskManagerMT.execute_tasks_parallel(
             tasks, str(self.root / 'summary'), task_callback=window.on_task_finished)
-        with patch('ui.main_window.QMessageBox.information') as information:
+        with patch.object(window, 'show_completion') as information:
             window.on_finished(results)
         self.assertIn('成功 2 · 失败 1 · 输出 2 个', window.task_summary.text())
-        self.assertIn('实际输出文件数: 2', information.call_args.args[2])
+        self.assertIn('实际输出文件数: 2', information.call_args.args[0])
+        self.assertIn('不支持的素材格式', information.call_args.args[1])
+
+    def test_real_worker_failure_details_survive_selection_and_refresh(self):
+        window = self.window
+        window.output_dir = str(self.root / 'worker-output')
+        window.use_multithread = True
+        failure = OSError(1455, '页面文件太小，无法完成操作')
+        with patch('core.task_manager_mt.TaskManagerMT._write_task', side_effect=failure), \
+                patch.object(window, 'show_completion') as completion:
+            window.start_task()
+            deadline = time.monotonic() + 5
+            while window.running and time.monotonic() < deadline:
+                self.app.processEvents()
+                time.sleep(0.01)
+            window.worker.wait(5000)
+            self.app.processEvents()
+        self.assertFalse(window.running)
+        self.assertEqual(len(window.run_failures), 3)
+        for row in range(window.file_list.count()):
+            item = window.file_list.item(row)
+            self.assertEqual(item.data(Qt.UserRole + 1), 'failed')
+            detail = item.data(window.file_list.DETAIL_ROLE)
+            self.assertIn('1455', detail)
+            self.assertIn('页面文件太小', detail)
+            self.assertIn(item.data(window.file_list.SOURCE_ROLE), item.toolTip())
+            self.assertIn(detail, item.toolTip())
+            window.file_list.setCurrentRow(row)
+            window.update_preview()
+            window.preview_editor.refresh_preview()
+            window.check_input_validation()
+            self.assertEqual(item.data(window.file_list.DETAIL_ROLE), detail)
+            self.assertIn(detail, item.toolTip())
+        self.assertIn('页面文件太小', completion.call_args.args[0])
+        self.assertIn('1455', completion.call_args.args[1])
+
+    def test_empty_exception_message_has_type_in_both_managers(self):
+        tasks = TaskManager.create_tasks(['text'], [self.window.media_files[0]],
+                                         TaskMode.SINGLE_COPY, self.window.preview_editor.current_style, (0, 0))
+        for manager, name in ((TaskManager.execute_tasks, 'serial'),
+                              (TaskManagerMT.execute_tasks_parallel, 'parallel')):
+            failures = []
+            with patch('core.media_processor.ImageProcessor.draw_text_on_image', side_effect=MemoryError()):
+                manager(tasks, str(self.root / name), task_callback=lambda *args: failures.append(args))
+            self.assertEqual(failures[0][2], 'MemoryError')
 
 
 if __name__ == '__main__':

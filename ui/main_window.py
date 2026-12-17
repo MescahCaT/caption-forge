@@ -9,18 +9,23 @@ from PyQt5.QtGui import QColor
 from PyQt5.QtGui import QDragEnterEvent, QDropEvent
 import sys
 from pathlib import Path
+from datetime import datetime
+from config.output_naming import NamingPreferences, NamingRule
+from config.settings import RECURSIVE_OUTPUT_FOLDER
 from core.models import TaskMode, TextStyle
 from core.task_manager import TaskManager
 from core.task_manager_mt import TaskManagerMT
 from core.input_handler import InputHandler
+from core.media_processor import ImageProcessor
+from core.output_handler import OutputHandler
 from utils.validator import validate_task_count
 from ui.preview_editor import PreviewEditor
 from ui.media_list import MediaList
 from ui.theme import LIGHT_THEME
+from ui.naming_dialog import NamingDialog
 
 class TaskWorker(QThread):
     progress = pyqtSignal(int, int, str)
-    finished = pyqtSignal(list)
     task_finished = pyqtSignal(object, bool, str)
     failed = pyqtSignal(str)
 
@@ -30,6 +35,7 @@ class TaskWorker(QThread):
         self.output_dir = output_dir
         self.use_multithread = use_multithread
         self.max_workers = max_workers
+        self.results = []
 
     def run(self):
         try:
@@ -43,9 +49,9 @@ class TaskWorker(QThread):
                     self.tasks, self.output_dir, self.progress.emit, self.task_finished.emit
                 )
         except Exception as error:
-            self.failed.emit(str(error))
+            self.failed.emit(str(error).strip() or type(error).__name__)
             results = []
-        self.finished.emit(results)
+        self.results = results
 
 class MainWindow(QMainWindow):
 
@@ -54,7 +60,15 @@ class MainWindow(QMainWindow):
         self.texts = []
         self.editing_text_index = 0
         self.media_files = []
+        self.media_output_dirs = {}
         self.output_dir = str(Path.home() / "Desktop")
+        self.naming_preferences = NamingPreferences()
+        naming_error = ''
+        try:
+            self.naming_rule = self.naming_preferences.load()
+        except (ValueError, TypeError) as error:
+            self.naming_rule = NamingRule()
+            naming_error = f'命名配置无法读取，已使用默认规则：{error}'
         self.task_mode = TaskMode.SINGLE_COPY
         self.text_style = None
         self.text_position = (50, 50)
@@ -63,10 +77,14 @@ class MainWindow(QMainWindow):
         self.running = False
         self.active_task_indices = {}
         self.run_error = ""
+        self.run_failures = []
         self.run_successes = 0
+        self.active_output_dirs = []
         self.text_image_mode = False
         self.canvas_color = (255, 255, 255)
         self.init_ui()
+        if naming_error:
+            self.statusBar().showMessage(naming_error)
 
     def init_ui(self):
         self.setWindowTitle('CaptionForge · 配字工坊')
@@ -188,6 +206,11 @@ class MainWindow(QMainWindow):
         hint = QLabel("拖入图片、视频或整个文件夹")
         hint.setObjectName('muted')
         layout.addWidget(hint)
+        self.folder_mode_label = QLabel()
+        self.folder_mode_label.setObjectName('muted')
+        self.folder_mode_label.setWordWrap(True)
+        self.folder_mode_label.hide()
+        layout.addWidget(self.folder_mode_label)
         self.file_list = MediaList()
         self.file_list.setAcceptDrops(True)
         self.file_list.currentRowChanged.connect(self.update_preview)
@@ -266,6 +289,11 @@ class MainWindow(QMainWindow):
         dir_layout.addWidget(btn_select_dir, 1)
         output_layout.addLayout(dir_layout)
 
+        self.naming_btn = QPushButton()
+        self.update_naming_button()
+        self.naming_btn.clicked.connect(self.edit_naming)
+        output_layout.addWidget(self.naming_btn, 0, Qt.AlignLeft)
+
         perf_layout = QHBoxLayout()
         self.mt_checkbox = QCheckBox("多线程加速")
         self.mt_checkbox.setChecked(self.use_multithread)
@@ -326,7 +354,7 @@ class MainWindow(QMainWindow):
         path = Path(file_path)
 
         if path.suffix.lower() == '.txt':
-            self.set_loaded_texts(InputHandler.parse_txt_file(file_path))
+            self.load_txt_file_path(file_path)
         elif path.suffix.lower() in ['.xlsx', '.xls']:
             self.load_excel_file_path(file_path)
         elif path.is_dir():
@@ -341,9 +369,17 @@ class MainWindow(QMainWindow):
     def load_txt_file(self):
         file_path, _ = QFileDialog.getOpenFileName(self, "选择TXT文件", "", "文本文件 (*.txt)")
         if file_path:
-            self.set_loaded_texts(InputHandler.parse_txt_file(file_path))
-            self.check_input_validation()
-            self.update_preview()
+            self.load_txt_file_path(file_path)
+
+    def load_txt_file_path(self, file_path):
+        try:
+            texts = InputHandler.parse_txt_file(file_path)
+        except (OSError, UnicodeError) as error:
+            QMessageBox.warning(self, "TXT导入失败", str(error))
+            return
+        self.set_loaded_texts(texts)
+        self.check_input_validation()
+        self.update_preview()
 
     def load_excel_file(self):
         file_path, _ = QFileDialog.getOpenFileName(self, "选择Excel文件", "", "Excel文件 (*.xlsx *.xls)")
@@ -376,15 +412,25 @@ class MainWindow(QMainWindow):
             self.add_folder_path(folder)
 
     def add_folder_path(self, folder):
-        files = InputHandler.parse_folder(folder)
+        try:
+            files, recursive = InputHandler.parse_folder_with_mode(folder)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "文件夹导入失败", str(error))
+            return
+        start_index = len(self.media_files)
         self.media_files.extend(files)
-        for f in files:
+        for index, f in enumerate(files, start_index):
+            if recursive:
+                self.media_output_dirs[index] = str(Path(f).parent / RECURSIVE_OUTPUT_FOLDER)
             self.file_list.add_media(f)
+        if recursive and not files:
+            QMessageBox.information(self, "未找到素材", "所选目录及其子目录中没有可处理的图片或视频（已跳过输出作品目录）")
         self.check_input_validation()
         self.update_preview()
 
     def clear_files(self):
         self.media_files.clear()
+        self.media_output_dirs.clear()
         self.file_list.clear()
         self.check_input_validation()
         self.update_preview()
@@ -414,7 +460,7 @@ class MainWindow(QMainWindow):
 
     def on_text_changed(self):
         text = self.text_input.toPlainText()
-        if text.strip() and (len(self.texts) > 1 or self.editing_text_index > 0):
+        if len(self.texts) > 1 or self.editing_text_index > 0:
             self.texts.extend([""] * max(0, self.editing_text_index + 1 - len(self.texts)))
             self.texts[self.editing_text_index] = text.strip()
         else:
@@ -427,6 +473,20 @@ class MainWindow(QMainWindow):
         if directory:
             self.output_dir = directory
             self.output_dir_label.setText(directory)
+
+    def update_naming_button(self):
+        mode = '自定义模板' if self.naming_rule.enabled else '默认规则'
+        self.naming_btn.setText(f'文件命名：{mode}…')
+
+    def edit_naming(self):
+        item = self.file_list.currentItem()
+        index = item.data(Qt.UserRole) if item is not None else 0
+        media = '' if self.text_image_mode or not self.media_files else self.media_files[index]
+        text = self.preview_editor.current_text
+        dialog = NamingDialog(self.naming_rule, self.naming_preferences, media, text, self)
+        if dialog.exec_() == NamingDialog.Accepted:
+            self.naming_rule = dialog.rule
+            self.update_naming_button()
 
     def on_mode_change(self, index):
         modes = [TaskMode.SINGLE_COPY, TaskMode.ONE_TO_ONE, TaskMode.RANDOM_MATCH]
@@ -451,21 +511,43 @@ class MainWindow(QMainWindow):
         text_count = len(self.texts)
         media_count = len(self.media_files)
         targets = self.target_indices()
+        task_count = len(targets)
         if self.text_image_mode:
             valid, message = (bool(text_count), "请输入文字或导入 TXT 文本" if not text_count else "")
+        elif self.task_mode == TaskMode.ONE_TO_ONE:
+            task_count = sum(index < text_count for index in targets)
+            valid = bool(task_count)
+            message = ("所选素材没有对应文案，请补充文案或更换匹配方式" if not valid else
+                       f"⚠️ 部分素材没有对应文案，将生成{task_count}个文件"
+                       if task_count < len(targets) else "")
         else:
             valid, message = validate_task_count(text_count, len(targets), self.task_mode.value)
+        if self.text_image_mode and valid:
+            texts_to_fit = self.texts[:1] if self.task_mode == TaskMode.SINGLE_COPY else self.texts
+            size = self.canvas_ratio_combo.currentData()
+            for text in texts_to_fit:
+                _, fits = ImageProcessor.fit_text_style(size, text, self.preview_editor.current_style)
+                if not fits:
+                    valid = False
+                    message = "文字过多，缩到最小字号仍无法放入画布，请减少文本或选择更大画布比例"
+                    break
         self.warning_label.setText(message)
         self.warning_label.setVisible(bool(message))
         completed = sum(self.file_list.item(row).data(Qt.UserRole + 1) == 'completed'
                         for row in range(self.file_list.count()))
         self.media_count_label.setText(f"{media_count} 个")
+        recursive_count = len(self.media_output_dirs)
+        self.folder_mode_label.setText(f'子目录素材 {recursive_count} 个：保存至各素材所在目录/{RECURSIVE_OUTPUT_FOLDER}/')
+        self.folder_mode_label.setVisible(bool(recursive_count) and not self.text_image_mode)
         if not self.running:
-            self.task_summary.setText(f"待处理 {len(targets)} · 完成 {completed}/{media_count}")
+            self.task_summary.setText(f"待处理 {task_count} · 完成 {completed}/{media_count}")
         return valid
 
     def start_task(self):
         if self.running:
+            return
+        if self.text_image_mode and not self.check_input_validation():
+            QMessageBox.warning(self, "文字超出画布", self.warning_label.text())
             return
         targets = self.target_indices()
         if not self.texts or (not self.text_image_mode and not targets):
@@ -495,8 +577,24 @@ class MainWindow(QMainWindow):
         if self.task_mode == TaskMode.ONE_TO_ONE and not any(index < len(self.texts) for index in targets):
             QMessageBox.warning(self, "警告", "所选素材没有对应文案，请补充文案或更换匹配方式")
             return
+        timestamp = datetime.now()
+        try:
+            for number, (index, task) in enumerate(indexed_tasks, 1):
+                if self.naming_rule.enabled:
+                    task.output_name = (
+                        OutputHandler.generate_text_filename(number, task.text, self.naming_rule, timestamp)
+                        if self.text_image_mode else
+                        OutputHandler.generate_filename(task.media_path, task.text, number, self.naming_rule, timestamp)
+                    )
+                if not self.text_image_mode:
+                    task.output_dir = self.media_output_dirs.get(index)
+        except ValueError as error:
+            QMessageBox.warning(self, "命名模板无效", str(error))
+            return
+        self.active_output_dirs = sorted({task.output_dir or self.output_dir for task in tasks})
         self.active_task_indices = {id(task): index for index, task in indexed_tasks}
         self.run_error = ""
+        self.run_failures = []
         self.run_successes = 0
         self.set_running(True)
         self.task_summary.setText("正在生成…")
@@ -505,7 +603,7 @@ class MainWindow(QMainWindow):
         self.worker.progress.connect(self.on_progress)
         self.worker.task_finished.connect(self.on_task_finished)
         self.worker.failed.connect(self.on_worker_failed)
-        self.worker.finished.connect(self.on_finished)
+        self.worker.finished.connect(self.on_worker_finished)
         self.worker.start()
 
     def set_running(self, running):
@@ -518,6 +616,9 @@ class MainWindow(QMainWindow):
     def on_task_finished(self, task, success, detail):
         if success:
             self.run_successes += 1
+        else:
+            detail = detail.strip() or '处理失败（未返回具体错误）'
+            self.run_failures.append((task.output_name, detail))
         index = self.active_task_indices.get(id(task))
         if index is not None and not self.text_image_mode:
             self.file_list.set_result(index, success, detail)
@@ -525,8 +626,13 @@ class MainWindow(QMainWindow):
     def on_worker_failed(self, error):
         self.run_error = error
 
+    def on_worker_finished(self):
+        self.worker.wait()
+        self.on_finished(self.worker.results)
+
     def closeEvent(self, event):
-        if self.running:
+        worker = getattr(self, 'worker', None)
+        if self.running or (isinstance(worker, QThread) and worker.isRunning()):
             QMessageBox.information(self, "任务进行中", "请等待当前任务完成后关闭窗口")
             event.ignore()
             return
@@ -579,11 +685,26 @@ class MainWindow(QMainWindow):
         output_count = len({str(Path(path)).casefold() for path in results})
         failed_count = max(0, len(self.active_task_indices) - self.run_successes)
         self.task_summary.setText(f"成功 {self.run_successes} · 失败 {failed_count} · 输出 {output_count} 个")
-        QMessageBox.information(
-            self, "完成",
-            f"任务结束\n成功任务: {self.run_successes}\n失败任务: {failed_count}\n实际输出文件数: {output_count}\n输出目录: {self.output_dir}"
-            + (f"\n错误: {self.run_error}" if self.run_error else "\n失败项可查看素材提示，并选择剩余素材重试")
+        errors = [f'{name}: {" ".join(detail.split())[:500]}' for name, detail in self.run_failures[:3]]
+        error_summary = '\n失败原因:\n' + '\n'.join(errors) if errors else ''
+        if len(self.run_failures) > 3:
+            error_summary += f'\n另有 {len(self.run_failures) - 3} 项失败，完整原因见素材提示'
+        self.show_completion(
+            f"任务结束\n成功任务: {self.run_successes}\n失败任务: {failed_count}\n实际输出文件数: {output_count}\n输出目录:\n"
+            + '\n'.join(self.active_output_dirs or [self.output_dir])
+            + error_summary
+            + (f"\n错误: {self.run_error}" if self.run_error else "\n失败项可查看素材提示，并选择剩余素材重试"),
+            '\n\n'.join(f'{name}\n{detail}' for name, detail in self.run_failures)
+            + (f'\n\n{self.run_error}' if self.run_error else '')
         )
+
+    def show_completion(self, message, details):
+        if not details:
+            QMessageBox.information(self, "完成", message)
+            return
+        dialog = QMessageBox(QMessageBox.Information, "完成", message, QMessageBox.Ok, self)
+        dialog.setDetailedText(details)
+        dialog.exec_()
 
 def run():
     app = QApplication(sys.argv)

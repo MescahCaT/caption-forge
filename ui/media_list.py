@@ -32,6 +32,9 @@ class ThumbnailJob(QRunnable):
 class MediaList(QListWidget):
     """后台生成素材缩略图，保留完整路径提示。"""
 
+    SOURCE_ROLE = Qt.UserRole + 2
+    DETAIL_ROLE = Qt.UserRole + 3
+
     def __init__(self):
         super().__init__()
         self.setObjectName('mediaList')
@@ -52,6 +55,8 @@ class MediaList(QListWidget):
         item.setSizeHint(QSize(0, 58))
         item.setData(Qt.UserRole, self.count())
         item.setData(Qt.UserRole + 1, "pending")
+        item.setData(self.SOURCE_ROLE, str(path))
+        item.setData(self.DETAIL_ROLE, "")
         self.addItem(item)
         if Path(path).suffix.lower() in IMAGE_FORMATS:
             self.pending.append((item, path))
@@ -80,10 +85,11 @@ class MediaList(QListWidget):
             item = self.item(row)
             if item.data(Qt.UserRole) == media_index:
                 item.setData(Qt.UserRole + 1, "completed" if success else "failed")
-                name = Path(item.toolTip().split("\n", 1)[0]).name
+                item.setData(self.DETAIL_ROLE, detail)
+                path = item.data(self.SOURCE_ROLE)
+                name = Path(path).name
                 item.setText(("✓ 已完成 · " if success else "失败 · ") + name)
-                path = item.toolTip().split("\n", 1)[0]
-                item.setToolTip(path + "\n" + detail)
+                item.setToolTip(path + ("\n输出: " if success else "\n失败原因: ") + detail)
                 if success:
                     self.blockSignals(True)
                     selected = item.isSelected()

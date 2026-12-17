@@ -24,6 +24,7 @@ class Task:
     output_name: str
     canvas_size: tuple[int, int] | None = None
     canvas_color: tuple[int, int, int] = (255, 255, 255)
+    output_dir: str | None = None
 
 class TaskMode(Enum):
     SINGLE_COPY = "single_copy"

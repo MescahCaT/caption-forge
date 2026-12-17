@@ -1,4 +1,7 @@
 from pathlib import Path
+from dataclasses import replace
+from contextlib import ExitStack
+from tempfile import TemporaryDirectory
 from PIL import Image, ImageDraw, ImageFont
 import numpy as np
 try:
@@ -6,10 +9,85 @@ try:
 except ImportError:
     from moviepy import VideoFileClip, ImageClip, CompositeVideoClip
 from core.models import TextStyle
-from config.settings import VIDEO_CODEC
+from config.settings import VIDEO_CODEC, VIDEO_ENCODING_THREADS
+from core.video_resources import VIDEO_PROCESSING_SLOT
 from utils.emoji_utils import emoji_image, split_graphemes
+from utils.text_utils import is_cjk_char
+
+
+def _wrap_paragraph(tokens, advances, emojis, spacing, area_width):
+    lines = []
+    line = []
+    word = []
+    spaces = []
+
+    def measure(tokens):
+        return sum(advances[token] for token in tokens) + max(0, len(tokens) - 1) * spacing
+
+    def flush_word():
+        nonlocal line
+        if not word:
+            return
+        candidate = line + spaces + word
+        if measure(candidate) <= area_width:
+            line = candidate
+        else:
+            if line:
+                lines.append(line)
+                line = []
+            for token in word:
+                if line and measure(line + [token]) > area_width:
+                    lines.append(line)
+                    line = []
+                line.append(token)
+        word.clear()
+        spaces.clear()
+
+    for token in tokens:
+        if token.isspace():
+            flush_word()
+            if line:
+                spaces.append(token)
+        elif is_cjk_char(token[0]) or emojis[token] is not None:
+            flush_word()
+            candidate = line + spaces + [token]
+            if line and measure(candidate) > area_width:
+                lines.append(line)
+                line = [token]
+            else:
+                line = candidate
+            spaces.clear()
+        else:
+            word.append(token)
+
+    flush_word()
+    if line:
+        lines.append(line)
+    return lines or [[]]
 
 class ImageProcessor:
+
+    @staticmethod
+    def fit_text_style(size, text, style, min_font_size=10):
+        low = min(min_font_size, style.font_size)
+        high = style.font_size
+        best_style = None
+        margin = 36
+        while low <= high:
+            font_size = (low + high) // 2
+            candidate = replace(style, font_size=font_size)
+            bounds = ImageProcessor.render_text_overlay(size, text, candidate, (0, 0)).getchannel('A').getbbox()
+            fits = (bounds is None or
+                    (bounds[2] - bounds[0] <= size[0] - margin * 2 and
+                     bounds[3] - bounds[1] <= size[1] - margin * 2))
+            if fits:
+                best_style = candidate
+                low = font_size + 1
+            else:
+                high = font_size - 1
+        if best_style is not None:
+            return best_style, True
+        return replace(style, font_size=min(min_font_size, style.font_size)), False
 
     @staticmethod
     def center_text_position(size, text, style):
@@ -63,17 +141,11 @@ class ImageProcessor:
         }
 
         def measure(line):
-            return sum(advances[char] for char in line) + max(0, len(line) - 1) * spacing
+            return sum(advances[token] for token in line) + max(0, len(line) - 1) * spacing
 
         lines = []
         for paragraph in paragraphs:
-            line = []
-            for char in paragraph:
-                if line and measure(line + [char]) > area_width:
-                    lines.append(line)
-                    line = []
-                line.append(char)
-            lines.append(line)
+            lines.extend(_wrap_paragraph(paragraph, advances, emojis, spacing, area_width))
         ascent, descent = font.getmetrics()
         height = ascent + descent
         line_data = []
@@ -118,16 +190,21 @@ class VideoProcessor:
         output_path: str
     ):
         """在视频上添加文本"""
-        video = VideoFileClip(video_path)
-        txt_clip = final = None
-        try:
+        with VIDEO_PROCESSING_SLOT, TemporaryDirectory(prefix='captionforge-video-') as temporary:
+            VideoProcessor._encode_video(video_path, text, style, position, output_path, temporary)
+
+    @staticmethod
+    def _encode_video(video_path, text, style, position, output_path, temporary):
+        with ExitStack() as resources:
+            video = VideoFileClip(video_path)
+            resources.callback(video.close)
             overlay = ImageProcessor.render_text_overlay(tuple(video.size), text, style, position)
             txt_clip = ImageClip(np.array(overlay), duration=video.duration)
+            resources.callback(txt_clip.close)
             final = CompositeVideoClip([video, txt_clip])
-            final.write_videofile(output_path, codec=VIDEO_CODEC, audio_codec='aac', logger=None)
-        finally:
-            if final is not None:
-                final.close()
-            if txt_clip is not None:
-                txt_clip.close()
-            video.close()
+            resources.callback(final.close)
+            final.write_videofile(
+                output_path, codec=VIDEO_CODEC, audio_codec='aac', logger=None,
+                threads=VIDEO_ENCODING_THREADS,
+                temp_audiofile=str(Path(temporary) / 'audio.m4a')
+            )

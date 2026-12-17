@@ -3,15 +3,18 @@ from PyQt5.QtWidgets import (
     QSpinBox, QSlider, QColorDialog, QCheckBox, QButtonGroup, QFileDialog, QGridLayout, QScrollArea,
     QComboBox, QInputDialog, QMessageBox, QToolButton, QFrame
 )
-from PyQt5.QtCore import Qt, QPointF, QRectF, QSize, QEvent, QTimer, QSignalBlocker, pyqtSignal
+from PyQt5.QtCore import Qt, QPointF, QRectF, QSize, QEvent, QTimer, QSignalBlocker, QThreadPool, pyqtSignal
 from PyQt5.QtGui import QPixmap, QColor, QImage, QIcon
 from pathlib import Path
 from PIL import Image
 from dataclasses import replace
 from core.models import TextStyle
 from core.media_processor import ImageProcessor
+from core.video_preview import VideoFrameCache
 from config.settings import DEFAULT_FONT_SIZE, DEFAULT_FONT_COLOR
 from config.style_presets import StylePresets
+from ui.video_preview_worker import VideoPreviewWorker
+from utils.file_utils import is_video
 
 class PreviewCanvas(QLabel):
     position_changed = pyqtSignal(int, int)
@@ -115,6 +118,9 @@ class PreviewEditor(QWidget):
         self.canvas_background = (255, 255, 255)
         self.current_style = TextStyle('', DEFAULT_FONT_SIZE, DEFAULT_FONT_COLOR)
         self.text_position = (50, 50)
+        self._preview_request = 0
+        self._preview_jobs = {}
+        self._video_cache = VideoFrameCache()
         self.resize_timer = QTimer(self)
         self.resize_timer.setSingleShot(True)
         self.resize_timer.setInterval(70)
@@ -446,10 +452,21 @@ class PreviewEditor(QWidget):
         )
 
     def clear_preview(self):
-        self.resize_timer.stop()
+        self._invalidate_video_preview()
         self.current_media = None
         self.current_text = ""
         self.canvas_size = None
+        self._reset_canvas()
+        self.canvas.setText("添加素材，在这里预览配字效果")
+        self.preview_info.setText("实时预览 · 彩色 Emoji · 可拖动文字")
+
+    def _invalidate_video_preview(self):
+        self._preview_request += 1
+        for job in self._preview_jobs.values():
+            job.cancelled.set()
+
+    def _reset_canvas(self):
+        self.resize_timer.stop()
         self.canvas.base_pixmap = None
         self.canvas.source_image = None
         self.canvas.text_to_render = ""
@@ -460,8 +477,6 @@ class PreviewEditor(QWidget):
         self.canvas.setMinimumSize(1, 1)
         self.canvas.setMaximumSize(16777215, 16777215)
         self.scroll.setWidgetResizable(True)
-        self.canvas.setText("添加素材，在这里预览配字效果")
-        self.preview_info.setText("实时预览 · 彩色 Emoji · 可拖动文字")
 
     def refresh_preview(self):
         if self.canvas_size:
@@ -471,6 +486,7 @@ class PreviewEditor(QWidget):
             self.load_preview(self.current_media, self.current_text, self.current_style)
 
     def load_text_canvas(self, size, background, text, style):
+        self._invalidate_video_preview()
         self.canvas.drag_start = None
         self.canvas.unsetCursor()
         self.current_media = None
@@ -481,39 +497,77 @@ class PreviewEditor(QWidget):
         self.canvas.source_image = Image.new('RGB', size, background).convert('RGBA')
         self.canvas.base_pixmap = None
         self.canvas.text_to_render = text
-        self.canvas.text_style = style
-        self.text_position = ImageProcessor.center_text_position(size, text, style)
+        fitted_style, fits = ImageProcessor.fit_text_style(size, text, style)
+        self.canvas.text_style = fitted_style
+        self.text_position = ImageProcessor.center_text_position(size, text, fitted_style)
         self.canvas.text_position = self.text_position
         self.fit_preview()
-        self.preview_info.setText(f"纯文字图片 · {size[0]} × {size[1]} · 拖动文字调整位置")
+        self._set_text_canvas_info(fitted_style, fits)
+
+    def _set_text_canvas_info(self, fitted_style, fits):
+        width, height = self.canvas_size
+        message = f"纯文字图片 · {width} × {height} · 拖动文字调整位置"
+        if fitted_style.font_size < self.current_style.font_size:
+            message += f" · 自动适配字号 {fitted_style.font_size}"
+        if not fits:
+            message += " · 文字仍超出画布"
+        self.preview_info.setText(message)
 
     def load_preview(self, media_path: str, text: str, style: TextStyle):
-        self.canvas.drag_start = None
-        self.canvas.unsetCursor()
+        self._invalidate_video_preview()
+        self._reset_canvas()
         self.current_media = media_path
         self.canvas_size = None
         self.current_text = text
         self.set_style(style)
-        if not media_path or not Path(media_path).exists():
+        if not media_path:
             self.clear_preview()
+            return
+
+        if is_video(media_path):
+            self.canvas.setText("正在读取视频预览…")
+            self.preview_info.setText("视频首帧 · 加载中")
+            worker = VideoPreviewWorker(self._preview_request, media_path, self._video_cache)
+            worker.signals.finished.connect(self._on_video_frame)
+            self._preview_jobs[self._preview_request] = worker
+            QThreadPool.globalInstance().start(worker)
             return
 
         try:
             with Image.open(media_path) as source:
-                self.canvas.source_image = source.convert('RGBA')
-            self.resize_timer.stop()
-            self.canvas.base_pixmap = None
-            self.canvas.text_to_render = text
-            self.canvas.text_style = style
-            self.canvas.text_position = self.text_position
-            self.fit_preview()
-            self.preview_info.setText(
-                f"{self.canvas.source_image.width} × {self.canvas.source_image.height} · 拖动文字调整位置"
-            )
-
+                self._show_preview_image(source.convert('RGBA'))
         except Exception as e:
-            self.clear_preview()
-            self.canvas.setText(f"预览加载失败: {e}")
+            self._show_preview_error(str(e))
+
+    def _on_video_frame(self, request_id, frame, error):
+        self._preview_jobs.pop(request_id, None)
+        if request_id != self._preview_request:
+            return
+        if error:
+            self._show_preview_error(error)
+        elif frame is not None:
+            self._show_preview_image(frame, video=True)
+
+    def _show_preview_image(self, source, video=False):
+        self.canvas.source_image = source
+        self.canvas.base_pixmap = None
+        self.canvas.text_to_render = self.current_text
+        self.canvas.text_style = self.current_style
+        self.canvas.text_position = self.text_position
+        self.fit_preview()
+        label = "视频首帧 · " if video else ""
+        self.preview_info.setText(
+            f"{label}{source.width} × {source.height} · 拖动文字调整位置"
+        )
+
+    def _show_preview_error(self, error):
+        self._reset_canvas()
+        self.canvas.setText(f"预览加载失败: {error}")
+        self.preview_info.setText("读取失败 · 可点击刷新预览重试")
+
+    def closeEvent(self, event):
+        self._invalidate_video_preview()
+        super().closeEvent(event)
 
     def eventFilter(self, watched, event):
         if (watched is self.scroll.viewport() and event.type() == QEvent.Resize
@@ -542,12 +596,17 @@ class PreviewEditor(QWidget):
 
     def render_text_preview(self):
         if self.canvas_size:
-            self.text_position = ImageProcessor.center_text_position(
+            fitted_style, fits = ImageProcessor.fit_text_style(
                 self.canvas_size, self.current_text, self.current_style
             )
+            self.canvas.text_style = fitted_style
+            self.text_position = ImageProcessor.center_text_position(
+                self.canvas_size, self.current_text, fitted_style
+            )
+            self._set_text_canvas_info(fitted_style, fits)
         self.canvas.set_text_style(
             self.current_text,
-            self.current_style,
+            self.canvas.text_style if self.canvas_size else self.current_style,
             self.text_position
         )
 
@@ -556,4 +615,7 @@ class PreviewEditor(QWidget):
 
     def on_position_changed(self, x, y):
         self.text_position = (x, y)
-        self.canvas.set_text_style(self.current_text, self.current_style, self.text_position)
+        style = self.current_style
+        if self.canvas_size:
+            style, _ = ImageProcessor.fit_text_style(self.canvas_size, self.current_text, style)
+        self.canvas.set_text_style(self.current_text, style, self.text_position)

@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import closing
 from pathlib import Path
 from typing import Callable
 from core.models import Task
@@ -16,7 +17,7 @@ class TaskManagerMT:
         max_workers: int = 4,
         task_callback: Callable[[Task, bool, str], None] = None
     ) -> list[str]:
-        output_path = OutputHandler.create_output_directory(output_dir)
+        output_path = Path(output_dir)
         results = []
         completed = 0
 
@@ -31,48 +32,51 @@ class TaskManagerMT:
 
             for future in as_completed(futures):
                 completed += 1
-                task = futures[future]
+                task = futures.pop(future)
                 try:
                     result = future.result()
+                except Exception as e:
+                    detail = str(e).strip() or type(e).__name__
+                    if task_callback:
+                        task_callback(task, False, detail)
+                    if callback:
+                        callback(completed, len(tasks), f'失败: {task.output_name} - {detail}')
+                else:
                     results.append(result)
                     if task_callback:
                         task_callback(task, True, result)
                     if callback:
                         callback(completed, len(tasks), f'完成: {task.output_name}')
-                except Exception as e:
-                    if task_callback:
-                        task_callback(task, False, str(e))
-                    if callback:
-                        callback(completed, len(tasks), f'失败: {task.output_name} - {str(e)}')
 
         return results
 
     @staticmethod
     def _process_single_task(task: Task, output_path: Path) -> str:
+        output_path = OutputHandler.create_output_directory(task.output_dir or str(output_path))
         output_file = OutputHandler.reserve_output_path(output_path, task.output_name)
         try:
             TaskManagerMT._write_task(task, output_file)
-        except Exception:
-            output_file.unlink(missing_ok=True)
-            raise
+        except Exception as error:
+            detail = OutputHandler.cleanup_failed_output(output_file, error)
+            raise RuntimeError(detail) from error
         return str(output_file)
 
     @staticmethod
     def _write_task(task: Task, output_file: Path):
         if task.canvas_size:
-            processed_image = ImageProcessor.create_text_image(
+            with closing(ImageProcessor.create_text_image(
                 task.canvas_size, task.canvas_color, task.text, task.style, task.position
-            )
-            OutputHandler.save_image(processed_image, str(output_file))
+            )) as processed_image:
+                OutputHandler.save_image(processed_image, str(output_file))
 
         elif is_image(task.media_path):
-            processed_image = ImageProcessor.draw_text_on_image(
+            with closing(ImageProcessor.draw_text_on_image(
                 task.media_path,
                 task.text,
                 task.style,
                 task.position
-            )
-            OutputHandler.save_image(processed_image, str(output_file))
+            )) as processed_image:
+                OutputHandler.save_image(processed_image, str(output_file))
 
         elif is_video(task.media_path):
             VideoProcessor.add_text_to_video(
