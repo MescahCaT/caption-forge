@@ -262,6 +262,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.preview_editor, 1)
 
         self.music_panel = MusicPanel()
+        self.music_panel.changed.connect(self.check_input_validation)
         layout.addWidget(self.music_panel)
 
         self.output_toggle = QToolButton()
@@ -513,15 +514,30 @@ class MainWindow(QMainWindow):
                   if self.file_list.item(row).data(Qt.UserRole + 1) != 'completed'])
         return sorted(item.data(Qt.UserRole) for item in items)
 
+    def music_only_targets(self, targets):
+        if (self.text_image_mode or self.texts or not self.music_panel.enabled.isChecked()
+                or not self.music_panel.music_files()):
+            return []
+        return [index for index in targets if is_video(self.media_files[index])]
+
     def check_input_validation(self):
         if not hasattr(self, 'scope_combo'):
             return True
         text_count = len(self.texts)
         media_count = len(self.media_files)
         targets = self.target_indices()
+        music_targets = self.music_only_targets(targets)
         task_count = len(targets)
         if self.text_image_mode:
             valid, message = (bool(text_count), "请输入文字或导入 TXT 文本" if not text_count else "")
+        elif music_targets:
+            task_count = len(music_targets)
+            valid = True
+            message = ('仅为视频添加音乐，已跳过无文案的图片' if task_count < len(targets) else '')
+        elif not text_count:
+            task_count = 0
+            valid = False
+            message = '请输入文案；仅视频配乐请启用并导入音乐'
         elif self.task_mode == TaskMode.ONE_TO_ONE:
             task_count = sum(index < text_count for index in targets)
             valid = bool(task_count)
@@ -558,8 +574,9 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "文字超出画布", self.warning_label.text())
             return
         targets = self.target_indices()
-        if not self.texts or (not self.text_image_mode and not targets):
-            QMessageBox.warning(self, "警告", "请提供文案并选择要处理的素材")
+        music_targets = self.music_only_targets(targets)
+        if (not self.texts and not music_targets) or (not self.text_image_mode and not targets):
+            QMessageBox.warning(self, "警告", "请提供文案；仅为视频配乐时，请启用并导入音乐，再选择要处理的视频")
             return
         self.text_style = self.preview_editor.current_style
         self.text_position = self.preview_editor.get_final_position()
@@ -570,6 +587,12 @@ class MainWindow(QMainWindow):
                 self.task_mode, self.preview_editor.current_text
             )
             indexed_tasks = list(enumerate(tasks))
+        elif music_targets:
+            tasks = TaskManager.create_tasks(
+                [], [self.media_files[index] for index in music_targets], TaskMode.SINGLE_COPY,
+                self.text_style, self.text_position
+            )
+            indexed_tasks = list(zip(music_targets, tasks))
         elif self.task_mode == TaskMode.ONE_TO_ONE:
             tasks = TaskManager.create_tasks(
                 self.texts, self.media_files, self.task_mode, self.text_style, self.text_position
@@ -582,7 +605,8 @@ class MainWindow(QMainWindow):
             )
             indexed_tasks = list(zip(targets, tasks))
         tasks = [task for _, task in indexed_tasks]
-        if self.task_mode == TaskMode.ONE_TO_ONE and not any(index < len(self.texts) for index in targets):
+        if (not music_targets and self.task_mode == TaskMode.ONE_TO_ONE
+                and not any(index < len(self.texts) for index in targets)):
             QMessageBox.warning(self, "警告", "所选素材没有对应文案，请补充文案或更换匹配方式")
             return
         timestamp = datetime.now()

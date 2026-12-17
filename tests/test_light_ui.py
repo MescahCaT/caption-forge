@@ -12,6 +12,7 @@ from PyQt5.QtGui import QMouseEvent
 from PyQt5.QtWidgets import QApplication
 from PyQt5.QtTest import QTest
 from config.style_presets import StylePresets
+from config.music_settings import MusicPreferences
 from core.media_processor import ImageProcessor
 from ui.main_window import MainWindow
 
@@ -24,7 +25,9 @@ class TestLightUI(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         settings = QSettings(str(Path(self.directory.name) / 'styles.ini'), QSettings.IniFormat)
-        with patch('ui.preview_editor.StylePresets', return_value=StylePresets(settings)):
+        music_settings = QSettings(str(Path(self.directory.name) / 'music.ini'), QSettings.IniFormat)
+        with patch('ui.preview_editor.StylePresets', return_value=StylePresets(settings)), \
+                patch('ui.music_panel.MusicPreferences', return_value=MusicPreferences(music_settings)):
             self.window = MainWindow()
         self.editor = self.window.preview_editor
 
